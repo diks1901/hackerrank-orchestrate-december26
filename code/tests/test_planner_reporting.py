@@ -310,3 +310,186 @@ def test_real_case_smoke_comparisons_and_creative():
         assert "retention" in rec["reason"]
         assert "%" in rec["reason"]
         assert rec["source_id"].startswith("video-segment") or rec["source_id"]
+
+
+# ---------------------------------------------------------------------------
+# 4. Regression: randomization detection (negation + ambiguity)
+# ---------------------------------------------------------------------------
+
+
+def test_randomization_negation_is_never_randomized():
+    for negated in (
+        "This arm was not randomized.",
+        "Non-randomized assignment was used for the treatment.",
+        "Customers were not randomly assigned to the arms.",
+    ):
+        arms = [
+            _arm("arm_1", method="assigned at random",
+                 changed="The copy changed.", held="Both arms shared the budget."),
+            _arm("arm_2", method=negated,
+                 changed="The copy changed.", held="Both arms shared the budget."),
+        ]
+        record = _analyzed_comparison_record(
+            ABTestComparison(comparison_id="ab-test_t", reported_on="2026-06-03", arms=arms),
+            _request(),
+        )
+        finding = record["finding"]
+        assert "not a randomized experiment" in finding, negated
+        assert "association only" in finding, negated
+        assert "isolates one change" not in finding, negated
+
+
+def test_bare_random_wording_is_not_proof_of_randomization():
+    # "random" in a non-assignment context must not be read as randomization.
+    arms = [
+        _arm("arm_1", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+        _arm("arm_2", method="Random audit windows were logged by the tool.",
+             changed="The copy changed.", held="Both arms shared the budget."),
+    ]
+    record = _analyzed_comparison_record(
+        ABTestComparison(comparison_id="ab-test_t", reported_on="2026-06-03", arms=arms),
+        _request(),
+    )
+    finding = record["finding"]
+    assert "not a randomized experiment" in finding
+    assert "association only" in finding
+    assert "isolates one change" not in finding
+
+
+def test_all_positive_random_assignment_still_isolates():
+    arms = [
+        _arm("arm_1", method="Arm A was randomly assigned from the pool.",
+             changed="The copy changed.", held="Both arms shared the budget."),
+        _arm("arm_2", method="Arm B received a randomized share of the pool.",
+             changed="The copy changed.", held="Both arms shared the budget."),
+    ]
+    record = _analyzed_comparison_record(
+        ABTestComparison(comparison_id="ab-test_t", reported_on="2026-06-03", arms=arms),
+        _request(),
+    )
+    assert "isolates one change (The copy changed.)" in record["finding"]
+    assert "not a randomized experiment" not in record["finding"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression: held-fixed fallback preserves ALL arms
+# ---------------------------------------------------------------------------
+
+
+def test_held_fixed_fallback_preserves_parseable_arms_too():
+    arms = [
+        _arm("arm_1", method="assigned at random", changed="The copy changed.",
+             held="Both arms shared the budget."),
+        _arm("arm_2", method="assigned at random", changed="The copy changed.",
+             held="Everything differed per the notes."),
+    ]
+    phrases, parsed = _held_fixed_phrases(arms)
+    assert parsed is False
+    assert phrases == [
+        "arm_1: Both arms shared the budget.",
+        "arm_2: Everything differed per the notes.",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression: multi-delivery arm metadata consistency
+# ---------------------------------------------------------------------------
+
+
+def _row(arm_id: str, delivery_id: str, *, method: str, changed: str, held: str):
+    from schemas import ABTestRow
+
+    return ABTestRow(
+        comparison_id="ab-test_t", arm_id=arm_id, delivery_id=delivery_id,
+        assignment_method=method, changed_element=changed, held_fixed=held,
+        reported_on="2026-06-01",
+    )
+
+
+def test_multi_delivery_inconsistent_assignment_flagged_not_isolated():
+    rows = [
+        _row("arm_1", "d1", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+        _row("arm_1", "d2", method="assigned by the account team",
+             changed="The copy changed.", held="Both arms shared the budget."),
+        _row("arm_2", "d3", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+    ]
+    arms = [
+        _arm("arm_1", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+        _arm("arm_2", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+    ]
+    record = _analyzed_comparison_record(
+        ABTestComparison(comparison_id="ab-test_t", reported_on="2026-06-03", arms=arms),
+        _request(),
+        raw_rows=rows,
+    )
+    finding = record["finding"]
+    assert "inconsistent across deliveries (arm_1 assignment_method)" in finding
+    assert "no consistency is claimed" in finding
+    assert "not a randomized experiment" in finding
+    assert "isolates one change" not in finding
+    # both wordings are reported, none silently dropped
+    assert "assigned at random" in finding and "assigned by the account team" in finding
+
+
+def test_multi_delivery_inconsistent_changed_and_held_reported():
+    rows = [
+        _row("arm_1", "d1", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+        _row("arm_1", "d2", method="assigned at random",
+             changed="The image changed.", held="Nothing alike per the notes."),
+        _row("arm_2", "d3", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+    ]
+    arms = [
+        _arm("arm_1", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+        _arm("arm_2", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+    ]
+    record = _analyzed_comparison_record(
+        ABTestComparison(comparison_id="ab-test_t", reported_on="2026-06-03", arms=arms),
+        _request(),
+        raw_rows=rows,
+    )
+    finding = record["finding"]
+    assert "inconsistent across deliveries (arm_1 changed_element; arm_1 held_fixed)" in finding
+    assert "no consistency is claimed" in finding
+    assert "isolates one change" not in finding
+    # every distinct held-fixed wording is preserved verbatim
+    assert record["held_fixed"] == [
+        "arm_1: Both arms shared the budget.",
+        "arm_1: Nothing alike per the notes.",
+        "arm_2: Both arms shared the budget.",
+    ]
+    assert "Held-fixed wording quoted verbatim from the arm evidence." in finding
+
+
+def test_multi_delivery_consistent_rows_not_flagged():
+    rows = [
+        _row("arm_1", "d1", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+        _row("arm_1", "d2", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+        _row("arm_2", "d3", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+    ]
+    arms = [
+        _arm("arm_1", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+        _arm("arm_2", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+    ]
+    record = _analyzed_comparison_record(
+        ABTestComparison(comparison_id="ab-test_t", reported_on="2026-06-03", arms=arms),
+        _request(),
+        raw_rows=rows,
+    )
+    finding = record["finding"]
+    assert "inconsistent across deliveries" not in finding
+    assert "isolates one change (The copy changed.)" in finding
+    assert record["held_fixed"] == ["the budget"]

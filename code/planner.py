@@ -220,13 +220,46 @@ def _creative_recommendations(ev: CaseEvidence) -> list[dict]:
 _CHANGED_CLAUSE_RE = re.compile(r"\bchanged\b|\bdiffers?\b|\bdifference\b", re.IGNORECASE)
 _ACTION_PHRASE_RE = re.compile(
     r"\b(?:changed|adds?|removes?|replaces?|switch(?:es|ed)?|drops?)\b", re.IGNORECASE)
+# Randomization detection: a bare occurrence of "random" is not proof of a
+# randomized assignment. Positive evidence requires assignment-style wording
+# ("at random", "randomly assigned", "randomized share/assignment", ...);
+# explicit negation ("not randomized", "non-randomized", "not randomly
+# assigned") overrides positive matches; anything else is ambiguous and must
+# use association-only wording.
+_RANDOM_POS_RE = re.compile(
+    r"\bat random\b"
+    r"|\brandomly\s+(?:assigned|allocated|drawn|distributed|split|selected)"
+    r"|\brandomi[sz](?:ed|ation)?\b"
+    r"|\brandom\s+(?:share|group|assignment|allocation|split|design|experiment|trial)\b",
+    re.IGNORECASE)
+_RANDOM_NEG_RE = re.compile(
+    r"\b(?:not|no|never|without)\b[^.;]{0,40}\brandom\w*"
+    r"|\bnon[-\s]random\w*"
+    r"|\b(?:isn|wasn|aren|weren)'?t\s+random\w*",
+    re.IGNORECASE)
 _HELD_CLAUSE_RE = re.compile(
     r"\b(?:shared|held fixed|kept (?:constant|the same)|identical)\b", re.IGNORECASE)
-_RANDOM_RE = re.compile(r"\brandom", re.IGNORECASE)
+
 
 
 def _clauses(text: str) -> list[str]:
     return [c.strip() for c in re.split(r"(?<=[.;])\s+", (text or "").strip()) if c.strip()]
+
+
+def _assignment_randomness(text: str) -> str:
+    """Classify one assignment-method statement.
+
+    Returns "randomized" only for positive assignment-style randomization
+    wording, "negated" for explicit non-randomization, and "ambiguous"
+    otherwise (including bare "random" in unrelated contexts). Ambiguous and
+    negated both forbid causal language downstream.
+    """
+    t = text or ""
+    if _RANDOM_NEG_RE.search(t):
+        return "negated"
+    if _RANDOM_POS_RE.search(t):
+        return "randomized"
+    return "ambiguous"
 
 
 def _changed_element_phrases(arm_texts: list[str]) -> list[str]:
@@ -247,18 +280,47 @@ def _changed_element_phrases(arm_texts: list[str]) -> list[str]:
     return out
 
 
-def _held_fixed_phrases(arms: list) -> tuple[list[str], bool]:
+def _raw_held_entries(arms: list, rows_by_arm: dict[str, list] | None = None) -> list[str]:
+    """Raw held-fixed wording for EVERY arm, nothing silently dropped.
+
+    When per-delivery rows are available and an arm's wording differs across
+    its deliveries, every distinct wording is quoted. Otherwise the arm's
+    recorded wording is quoted verbatim.
+    """
+    entries: list[str] = []
+    for arm in arms:
+        texts: list[str] = []
+        for r in (rows_by_arm or {}).get(arm.arm_id, []):
+            t = (getattr(r, "held_fixed", "") or "").strip()
+            if t and t not in texts:
+                texts.append(t)
+        if not texts:
+            t = (arm.held_fixed or "").strip()
+            if t:
+                texts.append(t)
+        for t in texts:
+            entries.append(f"{arm.arm_id}: {t}")
+    return entries
+
+
+def _held_fixed_phrases(
+    arms: list,
+    rows_by_arm: dict[str, list] | None = None,
+    force_raw: bool = False,
+) -> tuple[list[str], bool]:
     """What every arm actually held fixed, from the arm-level evidence.
 
     Parses each arm's recorded held_fixed sentence(s) ("Both arms shared X, Y,
     and Z.") into tokens and intersects them across arms — the comparison
-    records what stays the same. Returns (phrases, parsed): when the evidence
-    cannot be parsed the raw arm sentences are quoted instead. Never a
-    hardcoded/canned list.
+    records what stays the same. Returns (phrases, parsed): when ANY arm's
+    wording cannot be parsed (or raw is forced), the raw wording of ALL arms
+    is preserved verbatim — a parseable arm is never silently dropped.
+    Never a hardcoded/canned list.
     """
+    if force_raw:
+        return _raw_held_entries(arms, rows_by_arm), False
     per_arm: list[set[str]] = []
     original: dict[str, str] = {}
-    raw_fallback: list[str] = []
     for arm in arms:
         tokens: set[str] = set()
         for clause in _clauses(arm.held_fixed):
@@ -280,12 +342,10 @@ def _held_fixed_phrases(arms: list) -> tuple[list[str], bool]:
                     original.setdefault(piece.lower(), piece)
         if tokens:
             per_arm.append(tokens)
-        else:
-            raw_fallback.append(f"{arm.arm_id}: {(arm.held_fixed or '').strip()}")
     if per_arm and len(per_arm) == len(arms):
         common = sorted(set.intersection(*per_arm))
         return [original[t] for t in common], True
-    return raw_fallback, False
+    return _raw_held_entries(arms, rows_by_arm), False
 
 
 def _arm_result_sentence(arm, request: MarketingRequest) -> str:
@@ -330,19 +390,63 @@ def _arm_result_sentence(arm, request: MarketingRequest) -> str:
     )
 
 
-def _analyzed_comparison_record(test, request: MarketingRequest) -> dict:
+def _analyzed_comparison_record(
+    test,
+    request: MarketingRequest,
+    raw_rows: list | None = None,
+) -> dict:
     """One analyzed comparison record with evidence-based design flags.
 
     Every retrieved comparison is reported — including designs that are not
     clean randomized experiments, which are flagged rather than dropped. A
     specific creative element is never claimed to have caused a difference
-    unless the comparison isolates exactly that one element under random
-    assignment; otherwise the finding states the association only.
+    unless the comparison isolates exactly that one element under an
+    explicitly randomized assignment; otherwise the finding states the
+    association only. ``raw_rows`` carries the per-delivery ABTestRow rows for
+    the comparison: multi-delivery arms whose changed-element, held-fixed, or
+    assignment-method wording differs across deliveries are flagged and no
+    consistency is claimed; every distinct wording is reported.
     """
+    rows_by_arm: dict[str, list] = {}
+    for r in (raw_rows or []):
+        rows_by_arm.setdefault(r.arm_id, []).append(r)
+
+    def _field_texts(arm, field: str) -> list[str]:
+        texts: list[str] = []
+        for r in rows_by_arm.get(arm.arm_id, []):
+            t = (getattr(r, field, "") or "").strip()
+            if t and t not in texts:
+                texts.append(t)
+        if not texts:
+            t = (getattr(arm, field, "") or "").strip()
+            if t:
+                texts.append(t)
+        return texts
+
+    # Multi-delivery metadata consistency (changed element, held fixed,
+    # assignment method): differing wording across an arm's deliveries is
+    # flagged; consistency is never claimed when the evidence differs.
+    inconsistent: list[str] = []
+    for arm in test.arms:
+        for field in ("assignment_method", "changed_element", "held_fixed"):
+            if len(_field_texts(arm, field)) > 1:
+                inconsistent.append(f"{arm.arm_id} {field}")
+    assignment_inconsistent = any(x.endswith("assignment_method") for x in inconsistent)
+    changed_inconsistent = any(x.endswith("changed_element") for x in inconsistent)
+    held_inconsistent = any(x.endswith("held_fixed") for x in inconsistent)
+
     arm_ids = [a.arm_id for a in test.arms]
-    varied = _changed_element_phrases([a.changed_element for a in test.arms])
-    held, held_parsed = _held_fixed_phrases(test.arms)
-    randomized = all(_RANDOM_RE.search(a.assignment_method or "") for a in test.arms)
+    changed_texts = [t for a in test.arms for t in _field_texts(a, "changed_element")]
+    varied = _changed_element_phrases(changed_texts)
+    held, held_parsed = _held_fixed_phrases(
+        test.arms, rows_by_arm, force_raw=held_inconsistent)
+    randomized = (
+        all(
+            all(_assignment_randomness(t) == "randomized" for t in _field_texts(a, "assignment_method"))
+            for a in test.arms
+        )
+        and not assignment_inconsistent
+    )
     # Multiple variables differ only when the evidence names more than one
     # change-action phrase (e.g. "the headline changed" AND "the image
     # changed"). Control/treatment contrast wording ("the incumbent retains
@@ -352,20 +456,29 @@ def _analyzed_comparison_record(test, request: MarketingRequest) -> dict:
     action_phrases = [p for p in varied if _ACTION_PHRASE_RE.search(p)]
     multi_variable = len(action_phrases) > 1 or (not action_phrases and len(varied) > 1)
     single_change: tuple[str, str] | None = None
-    if len(action_phrases) == 1:
-        single_change = ("change", action_phrases[0])
-    elif len(varied) == 1:
-        single_change = ("difference", varied[0])
+    if not changed_inconsistent:
+        if len(action_phrases) == 1:
+            single_change = ("change", action_phrases[0])
+        elif len(varied) == 1:
+            single_change = ("difference", varied[0])
 
     parts = [
         f"Comparison {test.comparison_id} (reported {test.reported_on}) compared "
         f"{', '.join(arm_ids)}."
     ]
     for arm in test.arms:
+        changed_txt = " | ".join(_field_texts(arm, "changed_element")) or "not stated"
+        method_txt = " | ".join(_field_texts(arm, "assignment_method")) or "not stated"
         parts.append(
-            f"{arm.arm_id}: changed element \u2014 {arm.changed_element or 'not stated'} "
-            f"Assignment method \u2014 {arm.assignment_method or 'not stated'} "
+            f"{arm.arm_id}: changed element \u2014 {changed_txt} "
+            f"Assignment method \u2014 {method_txt} "
             f"Results \u2014 {_arm_result_sentence(arm, request)}."
+        )
+    if inconsistent:
+        parts.append(
+            "Design note: arm metadata is inconsistent across deliveries "
+            f"({'; '.join(inconsistent)}); no consistency is claimed and no "
+            "single-element attribution is made."
         )
     if multi_variable:
         parts.append(
@@ -385,7 +498,10 @@ def _analyzed_comparison_record(test, request: MarketingRequest) -> dict:
             f"({single_change[1]}) under random assignment."
         )
     else:
-        parts.append("Design note: the recorded evidence does not state what changed.")
+        parts.append(
+            "Design note: the recorded evidence does not isolate a single stated change "
+            "for attribution."
+        )
     if not held_parsed and held:
         parts.append("Held-fixed wording quoted verbatim from the arm evidence.")
 
@@ -399,17 +515,24 @@ def _analyzed_comparison_record(test, request: MarketingRequest) -> dict:
     }
 
 
-def _comparisons(ev: CaseEvidence, request: MarketingRequest) -> list[dict]:
+def _comparisons(
+    ev: CaseEvidence,
+    request: MarketingRequest,
+    rows_by_test: dict[str, list] | None = None,
+) -> list[dict]:
     """Analyzed completed A/B tests plus a proposed comparison when asked.
 
     Each analyzed record reports every arm's primary and secondary results,
     its actual changed element and assignment method, and the held-fixed
     evidence shared by all arms. Comparisons that are not clean randomized
     experiments are kept and flagged, never discarded or over-claimed.
+    ``rows_by_test`` supplies raw per-delivery rows for multi-delivery
+    consistency checks.
     """
     rows: list[dict] = []
     for test in ev.ab_tests:
-        rows.append(_analyzed_comparison_record(test, request))
+        rows.append(_analyzed_comparison_record(
+            test, request, raw_rows=(rows_by_test or {}).get(test.comparison_id)))
     ql = request.question.lower()
     if "proposed" in ql or "test" in ql:
         rule = (
@@ -473,7 +596,10 @@ def plan_case(
         allocation=res,
         decision_metrics=_decision_metrics(ev, request, interpretation),
         creative_recommendations=_creative_recommendations(ev),
-        comparisons=_comparisons(ev, request),
+        comparisons=_comparisons(ev, request, {
+            t.comparison_id: store.ab_tests_by_comparison.get(t.comparison_id, [])
+            for t in ev.ab_tests
+        }),
         evidence_refs=_evidence_refs(ev, res),
         reasoning=reasoning,
     )
