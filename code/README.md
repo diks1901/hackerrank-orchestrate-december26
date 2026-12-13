@@ -109,11 +109,19 @@ without a key and never alters numbers. See `evaluation/usage_report.md`.
 python -m pytest tests/ -q
 ```
 
-69 tests cover the evidence engine, the economics engines (NV-1/2/3, MC-1/2/3),
+78 tests cover the evidence engine, the economics engines (NV-1/2/3, MC-1/2/3),
 the allocator (37-sample exact parity, NV-2/MC-2/MC-3 mode behavior, budget
-conservation, directive handling), the reporting layer (video-retention
-creative recommendations and evidence-based A/B comparison records) and
-enforce that production modules contain no case-id rules.
+conservation, directive handling), and 19 targeted reporting regressions:
+video-retention creative recommendations (retention-ratio ranking, tie-breaks,
+zero-start exclusion, single/flat wording variants) and evidence-based A/B
+comparison records (mixed control/treatment metadata fixtures, multi-variable
+attribution guards, unparseable held-fixed fallback, randomization negation and
+ambiguity detection, all-arms verbatim held-fixed fallback, multi-delivery
+metadata consistency checks, temporal cutoff of reporting rows, and
+causal-attribution suppression when any metadata is inconsistent) — plus
+enforcement that production modules contain no case-id rules. The suite is a
+regression and contract harness; it does not establish competition score,
+leaderboard rank, or allocation optimality.
 
 ## Archive contents (code.zip)
 

@@ -1,15 +1,40 @@
 # Usage report - run that generated `output.csv`
 
-**Run date**: 2026-12-13 (UTC) · **Command**: `cd code && python main.py` · **Result**: 500 rows, validation PASS (31,547 checks, 0 errors).
+**Run date**: 2026-12-13 (UTC) · **Command**: `cd code && python main.py` ·
+**Requests processed**: **500** · **Result**: 500 rows, validation PASS
+(31,547 checks, 0 errors).
 
-## Model calls, tokens, and costs
+## Models: configured versus actually invoked
+
+The only configured provider is **Google Gemini** (free-tier endpoint, wired in
+`code/config.py` / `code/reasoning.py`). Two models are configured:
+
+| Model | Role in code | Actually invoked in this run |
+| --- | --- | --- |
+| `gemini-2.5-flash` | `default_model` (optional narrative polish) | **No — zero calls** |
+| `gemini-2.5-flash-lite` | `fast_model` (optional narrative polish) | **No — zero calls** |
+
+"Configured" means the names are wired as options in the code; "actually
+invoked" is what the generating run truly called. **Actual model invocation in
+the generating run: none.** No `GEMINI_API_KEY` was configured and no hosted
+model was reachable; the pipeline reported `model_calls=0 fallback_used=True`.
+No token usage or model-generated content is invented anywhere in this
+submission: every rationale, finding, and recommendation string is
+deterministically composed from the evidence.
+
+## Token usage and cost (the 500-request run that generated `output.csv`)
 
 | Resource | Used in this run |
 | --- | --- |
-| Hosted model calls | **0** |
+| Requests processed | 500 |
+| Actual hosted model calls | 0 |
+| Actual model invocation | none |
 | Input tokens | 0 |
 | Output tokens | 0 |
-| Monetary cost | **$0.00** |
+| Total tokens | 0 |
+| Average tokens per request | 0 |
+| Estimated total cost | $0.00 |
+| Estimated cost per request | $0.00 |
 | Paid APIs or credits purchased | none |
 
 ## What ran instead of a model
@@ -21,15 +46,15 @@ model availability. The structured AI reasoning layer
 (`code/reasoning.py`) does run for every case in the form of the
 `StructuredReasoningEngine`: deterministic question interpretation into
 structured directives (with per-directive provenance phrases and
-explicit/inferred confidence) and evidence-backed rationale drafting.
+explicit/inferred confidence) and evidence-backed rationale drafting. This
+engine performs no model calls and consumes no tokens.
 
-A free-tier model engine (`ModelReasoningEngine`, Google Gemini free-tier
-endpoint per `code/config.py`) is wired for *narrative polish only* and was
-**not reachable in the generating environment**: no `GEMINI_API_KEY` was
-configured and outbound network egress is restricted to package registries
-in this build sandbox. The engine raises `ReasoningUnavailable`, the pipeline
-falls back to the structured engine, and the run reports
-`model_calls=0 fallback_used=True` (recorded in `output/validation` logs and
+The configured `ModelReasoningEngine` (Google Gemini models above) is wired
+for *narrative polish only* and was **not invoked in the generating run**: no
+`GEMINI_API_KEY` was configured and outbound network egress is restricted to
+package registries in this build sandbox. The engine raises
+`ReasoningUnavailable`, the pipeline falls back to the structured engine, and
+the run reports `model_calls=0 fallback_used=True` (recorded in run logs and
 `log.txt`). No model output is claimed anywhere in the submission; no
 deterministic text is mislabelled as model-written.
 
