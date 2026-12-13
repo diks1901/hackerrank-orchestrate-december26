@@ -204,6 +204,16 @@ def test_no_future_leakage_across_all_537_requests() -> None:
                         assert fl.effective_on > req.decision_deadline
         for comp in ev.ab_tests:
             assert comp.reported_on <= as_of
+            for arm in comp.arms:
+                assert arm.reported_on <= as_of
+                arm_spend = 0.0
+                for did in arm.delivery_ids:
+                    rec = store.deliveries_by_id[did]
+                    assert rec.delivery_date <= as_of, (req.case_id, comp.comparison_id, did)
+                    arm_spend += rec.spend_usd
+                assert abs(arm.total_spend_usd - round(arm_spend, 2)) <= 0.01, (
+                    req.case_id, comp.comparison_id, arm.arm_id
+                )
 
 
 def test_multi_delivery_ab_test_arm_pooling() -> None:

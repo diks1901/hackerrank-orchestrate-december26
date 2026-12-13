@@ -27,15 +27,44 @@ from schemas import (
 )
 
 
-_LOW_TRUST_OUTCOME_MARKERS = (
-    "operational dashboard export",
+# ---------------------------------------------------------------------------
+# Outcome measurement trust classification
+# ---------------------------------------------------------------------------
+# Category markers are checked in the documented precedence order inside
+# classify_outcome_measurement(). The categories map onto the four consistent
+# metric statuses:
+#   - "pending":         a measurement that is not final yet (no count, or an
+#                        explicitly open review / pending reconciliation).
+#   - "partial_window":  a measured value from a known-incomplete reporting
+#                        window; usable only flagged as partial, never silently
+#                        confirmed.
+#   - "unavailable":     no usable qualifying measurement (missing report, or a
+#                        record whose number cannot serve as one: dashboard
+#                        placeholder, operational dashboard export, planning-deck
+#                        attribution, provisional draft).
+#   - "confirmed":       signed/final/reconciled or ordinary settled evidence
+#                        that can contribute to the qualifying outcome metric.
+
+# Non-contributing artifacts. These strings frequently reference the signed
+# report they defer to (e.g. "Dashboard placeholder. The signed qualifying
+# outcome report controls the decision."), so artifact markers must be checked
+# before signed markers.
+_ARTIFACT_OUTCOME_MARKERS = (
     "dashboard placeholder",
+    "operational dashboard export",
+    "planning deck",
+    "planning attribution",
     "provisional",
-    "partial export",
-    "migration reconciliation pending",
 )
 
-_HIGH_TRUST_OUTCOME_MARKERS = (
+# Explicitly pending settlements.
+_PENDING_OUTCOME_MARKERS = (
+    "migration reconciliation pending",
+    "qualification review still open",
+)
+
+# Signed / final / reconciled evidence; outranks ordinary snapshots (tier 3).
+_SIGNED_OUTCOME_MARKERS = (
     "signed review",
     "signed seven-day",
     "signed return reconciliation",
@@ -44,23 +73,56 @@ _HIGH_TRUST_OUTCOME_MARKERS = (
     "final attributed",
 )
 
+# Incomplete reporting windows. "first six hours" covers the old-dashboard
+# export that spans one complete day plus only part of the next one. Note that
+# merely containing the word "dashboard" is NOT partial-window evidence (e.g.
+# the old-dashboard numerator is an ordinary settled funnel measurement).
+_PARTIAL_WINDOW_OUTCOME_MARKERS = (
+    "partial export",
+    "final day is incomplete",
+    "first six hours",
+)
+
+
+def classify_outcome_measurement(report: OutcomeReport) -> tuple[int, MetricStatus]:
+    """Classify one outcome report as (trust tier, metric status).
+
+    Trust tiers: 3 = signed/final/reconciled, 2 = ordinary settled (default,
+    including NULL definitions), 1 = non-contributing artifact. The original
+    record (count, definition, report_id) is always preserved by the resolver;
+    classification only decides precedence and whether the number can
+    contribute to the qualifying outcome metric.
+    """
+    defn = (report.measurement_definition or "").lower()
+
+    # 1. Non-contributing artifacts: never a qualifying measurement, whatever
+    #    their count or wording (placeholders defer to the signed report).
+    if any(marker in defn for marker in _ARTIFACT_OUTCOME_MARKERS):
+        return 1, "unavailable"
+
+    # 2. Not final yet: no count, or an explicitly open review / pending
+    #    migration reconciliation. A measured zero is a count (not pending).
+    if report.count is None or any(marker in defn for marker in _PENDING_OUTCOME_MARKERS):
+        return 2, "pending"
+
+    # 3. Signed / final / reconciled evidence.
+    if any(marker in defn for marker in _SIGNED_OUTCOME_MARKERS):
+        return 3, "confirmed"
+
+    # 4. Incomplete reporting windows: measured, but never silently confirmed.
+    if any(marker in defn for marker in _PARTIAL_WINDOW_OUTCOME_MARKERS):
+        return 2, "partial_window"
+
+    # 5. Ordinary settled report (includes NULL measurement_definition).
+    return 2, "confirmed"
+
 
 def _outcome_trust_tier(report: OutcomeReport) -> int:
-    defn = (report.measurement_definition or "").lower()
-    if any(marker in defn for marker in _LOW_TRUST_OUTCOME_MARKERS):
-        return 1
-    if "pending" not in defn and any(marker in defn for marker in _HIGH_TRUST_OUTCOME_MARKERS):
-        return 3
-    return 2
+    return classify_outcome_measurement(report)[0]
 
 
 def _outcome_status(report: OutcomeReport) -> MetricStatus:
-    if report.count is None:
-        return "pending"
-    defn = (report.measurement_definition or "").lower()
-    if "partial" in defn:
-        return "partial_window"
-    return "confirmed"
+    return classify_outcome_measurement(report)[1]
 
 
 def resolve_outcome_reports(
@@ -306,6 +368,34 @@ def compute_primary_metric(
     return None, "USD", "unavailable"
 
 
+def _roll_up_outcomes(
+    outcomes: list[ResolvedOutcome | None],
+) -> tuple[int | None, MetricStatus]:
+    """Roll up per-delivery resolved outcomes with consistent status semantics.
+
+    - "pending" wins first: the aggregate is not final while any delivery is
+      awaiting settlement.
+    - A missing report or a non-contributing "unavailable" record (placeholder,
+      operational export, planning attribution, provisional draft) makes the
+      total unknown -> (None, "unavailable"); its count never leaks into the sum.
+    - Otherwise measured counts ("confirmed" and "partial_window") sum, and any
+      partial window keeps the aggregate flagged "partial_window" so partial
+      evidence never silently becomes confirmed. Counts are preserved verbatim
+      (a measured zero stays zero).
+    """
+    if any(o is not None and o.status == "pending" for o in outcomes):
+        return None, "pending"
+    if any(o is None or o.status == "unavailable" for o in outcomes):
+        return None, "unavailable"
+    total = sum(o.count for o in outcomes if o is not None and o.count is not None)
+    status: MetricStatus = (
+        "partial_window"
+        if any(o is not None and o.status == "partial_window" for o in outcomes)
+        else "confirmed"
+    )
+    return total, status
+
+
 def _build_delivery_evidence(
     store: DatasetStore,
     delivery: DeliveryRecord,
@@ -376,30 +466,9 @@ def _aggregate_scope_ad(
     ad = store.ads_by_id[ad_id]
     total_spend = round(sum(d.delivery.spend_usd for d in deliveries), 2)
 
-    outcome_counts = [
-        d.primary_outcome.count
-        for d in deliveries
-        if d.primary_outcome is not None and d.primary_outcome.count is not None
-    ]
-    has_missing_outcome = any(d.primary_outcome is None for d in deliveries)
-    has_pending_outcome = any(
-        d.primary_outcome is not None and d.primary_outcome.status == "pending"
-        for d in deliveries
+    total_outcomes, agg_outcome_status = _roll_up_outcomes(
+        [d.primary_outcome for d in deliveries]
     )
-    has_partial_outcome = any(
-        d.primary_outcome is not None and d.primary_outcome.status == "partial_window"
-        for d in deliveries
-    )
-
-    if has_pending_outcome:
-        total_outcomes: int | None = None
-        agg_outcome_status: MetricStatus = "pending"
-    elif has_missing_outcome:
-        total_outcomes = None
-        agg_outcome_status = "unavailable"
-    else:
-        total_outcomes = sum(outcome_counts)
-        agg_outcome_status = "partial_window" if has_partial_outcome else "confirmed"
 
     p_val, p_unit, p_status = compute_primary_metric(
         request=request,
@@ -472,12 +541,30 @@ def _build_ab_tests_for_case(
     store: DatasetStore,
     case_delivery_map: dict[str, DeliveryEvidence],
     request: MarketingRequest,
-) -> list[ABTestComparison]:
+) -> tuple[list[ABTestComparison], list[EvidenceRef]]:
+    """Build A/B comparisons visible at as_of, plus explicit exclusion flags.
+
+    Every included A/B record satisfies reported_on <= as_of and every included
+    arm delivery satisfies delivery_date <= as_of (both in-map deliveries and
+    fallback deliveries outside case_delivery_map). An invalid delivery is
+    excluded from its arm and explicitly flagged in the returned EvidenceRef
+    list; a comparison whose arm loses all of its deliveries is dropped whole
+    (a comparison without both arms cannot support a conclusion) and flagged as
+    well. Multi-delivery randomized arms keep pooling their valid deliveries.
+    """
     comparison_ids: set[str] = set()
     for did in case_delivery_map:
         comparison_ids.update(store.comparisons_by_delivery.get(did, []))
 
     results: list[ABTestComparison] = []
+    exclusion_refs: list[EvidenceRef] = []
+    flagged_ids: set[str] = set()
+
+    def _flag(source_id: str, detail: str) -> None:
+        if source_id not in flagged_ids:
+            flagged_ids.add(source_id)
+            exclusion_refs.append(EvidenceRef(source_id=source_id, detail=detail))
+
     for comp_id in sorted(comparison_ids):
         rows = [
             row
@@ -492,9 +579,35 @@ def _build_ab_tests_for_case(
             arms_grouped[row.arm_id].append(row)
 
         arm_evidences: list[ABTestArmEvidence] = []
+        included_rows: list = []
+        dropped_comparison = False
         for arm_id in sorted(arms_grouped):
             arm_rows = arms_grouped[arm_id]
-            dids = [r.delivery_id for r in arm_rows]
+            # Delivery-date cutoff for every arm delivery (in-map and fallback):
+            # a delivery dated after as_of must never contribute spend, outcomes
+            # or secondary metrics to a comparison.
+            valid_rows = []
+            for row in arm_rows:
+                delivery = store.deliveries_by_id.get(row.delivery_id)
+                if delivery is not None and delivery.delivery_date <= request.as_of:
+                    valid_rows.append(row)
+                else:
+                    when = delivery.delivery_date if delivery is not None else "unknown"
+                    _flag(
+                        row.delivery_id,
+                        f"Excluded from A/B comparison {comp_id}, arm {arm_id}: delivery "
+                        f"{row.delivery_id} has delivery_date {when} after as_of {request.as_of}.",
+                    )
+            if not valid_rows:
+                _flag(
+                    comp_id,
+                    f"A/B comparison {comp_id} excluded from evidence: arm {arm_id} has no "
+                    f"deliveries on or before as_of {request.as_of}.",
+                )
+                dropped_comparison = True
+                break
+            included_rows.extend(valid_rows)
+            dids = [r.delivery_id for r in valid_rows]
             deliv_evs = [
                 case_delivery_map[did]
                 if did in case_delivery_map
@@ -502,21 +615,7 @@ def _build_ab_tests_for_case(
                 for did in dids
             ]
             total_spend = round(sum(d.delivery.spend_usd for d in deliv_evs), 2)
-            if any(d.primary_outcome is None for d in deliv_evs):
-                tot_out, p_status = None, "unavailable"
-            elif any(d.primary_outcome and d.primary_outcome.status == "pending" for d in deliv_evs):
-                tot_out, p_status = None, "pending"
-            else:
-                tot_out = sum(
-                    d.primary_outcome.count
-                    for d in deliv_evs
-                    if d.primary_outcome and d.primary_outcome.count is not None
-                )
-                p_status = (
-                    "partial_window"
-                    if any(d.primary_outcome and d.primary_outcome.status == "partial_window" for d in deliv_evs)
-                    else "confirmed"
-                )
+            tot_out, p_status = _roll_up_outcomes([d.primary_outcome for d in deliv_evs])
             p_val, _, p_status = compute_primary_metric(
                 request=request,
                 spend_usd=total_spend,
@@ -546,7 +645,7 @@ def _build_ab_tests_for_case(
                         else exact >= request.secondary_limit_pct
                     )
 
-            first = arm_rows[0]
+            first = valid_rows[0]
             arm_evidences.append(
                 ABTestArmEvidence(
                     arm_id=arm_id,
@@ -556,7 +655,7 @@ def _build_ab_tests_for_case(
                     assignment_method=first.assignment_method,
                     changed_element=first.changed_element,
                     held_fixed=first.held_fixed,
-                    reported_on=max(r.reported_on for r in arm_rows),
+                    reported_on=max(r.reported_on for r in valid_rows),
                     total_spend_usd=total_spend,
                     total_qualifying_outcomes=tot_out,
                     primary_metric_value=p_val,
@@ -569,14 +668,17 @@ def _build_ab_tests_for_case(
                 )
             )
 
+        if dropped_comparison:
+            continue
+
         results.append(
             ABTestComparison(
                 comparison_id=comp_id,
-                reported_on=max(r.reported_on for r in rows),
+                reported_on=max(r.reported_on for r in included_rows),
                 arms=arm_evidences,
             )
         )
-    return results
+    return results, exclusion_refs
 
 
 def _build_peer_benchmarks(
@@ -607,6 +709,7 @@ def _collect_evidence_refs(
     eligible_scopes: list[ScopeEvidence],
     ineligible_scopes: list[ScopeEvidence],
     ab_tests: list[ABTestComparison],
+    extra_refs: list[EvidenceRef] | None = None,
 ) -> list[EvidenceRef]:
     refs: list[EvidenceRef] = [
         EvidenceRef(
@@ -679,6 +782,9 @@ def _collect_evidence_refs(
             f"Completed A/B comparison with {len(comp.arms)} arms reported {comp.reported_on}.",
         )
 
+    for ref in extra_refs or []:
+        _add(ref.source_id, ref.detail)
+
     return refs
 
 
@@ -723,10 +829,12 @@ def build_case_evidence(store: DatasetStore, request: MarketingRequest) -> CaseE
         else:
             ineligible_scopes.append(scope_ev)
 
-    ab_tests = _build_ab_tests_for_case(store, case_delivery_map, request)
+    ab_tests, ab_exclusion_refs = _build_ab_tests_for_case(store, case_delivery_map, request)
     peer_benchmarks = _build_peer_benchmarks(store, request)
     all_campaign_ads = list(store.ads_by_campaign.get(request.campaign_id, []))
-    evidence_refs = _collect_evidence_refs(request, eligible_scopes, ineligible_scopes, ab_tests)
+    evidence_refs = _collect_evidence_refs(
+        request, eligible_scopes, ineligible_scopes, ab_tests, ab_exclusion_refs
+    )
 
     return CaseEvidence(
         request=request,
