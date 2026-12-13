@@ -1,0 +1,26 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Temporary files
+.DS_Store
+*.log
+
+# Local submission artifacts
+output.csv
+code.zip
+chat_transcript.zip
+agent-trace/
+log.txt
