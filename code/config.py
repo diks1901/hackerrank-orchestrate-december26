@@ -9,7 +9,18 @@ from pydantic import BaseModel, Field
 
 
 def _default_repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
+    """Resolve the challenge root that holds the supplied dataset/ directory.
+
+    Supports both packaged layouts: the kickoff layout (solution in a `code/`
+    directory beside `dataset/`) and the flat layout used by code.zip (solution
+    files extracted beside or above `dataset/`). Falls back to the kickoff
+    behaviour (parent of the code directory) when no dataset/ is found.
+    """
+    here = Path(__file__).resolve().parent
+    for candidate in (here, here.parent, here.parent.parent, Path.cwd(), Path.cwd().parent):
+        if (candidate / "dataset").is_dir():
+            return candidate
+    return here.parent
 
 
 class AppConfig(BaseModel):
