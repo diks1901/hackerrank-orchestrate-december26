@@ -493,3 +493,92 @@ def test_multi_delivery_consistent_rows_not_flagged():
     assert "inconsistent across deliveries" not in finding
     assert "isolates one change (The copy changed.)" in finding
     assert record["held_fixed"] == ["the budget"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Regression: temporal cutoff for reporting metadata rows
+# ---------------------------------------------------------------------------
+
+
+def test_post_as_of_or_invalid_rows_cannot_change_comparison_output():
+    from schemas import ABTestRow, DeliveryRecord
+
+    store = DatasetStore()
+    req = next(r for r in store.sample_requests if r.case_id == "case_01")
+    comp_id = "ab-test_01"
+    clean_rows = [
+        c for c in plan_case(store, req).comparisons
+        if c.get("comparison_id") == comp_id
+    ]
+    assert clean_rows, "fixture case must contain the comparison"
+
+    def _inject_and_plan(row, delivery=None):
+        if delivery is not None:
+            store.deliveries_by_id[delivery.delivery_id] = delivery
+        store.ab_tests_by_comparison[comp_id].append(row)
+        try:
+            plan = plan_case(store, req)
+            return [c for c in plan.comparisons if c.get("comparison_id") == comp_id]
+        finally:
+            store.ab_tests_by_comparison[comp_id].remove(row)
+            if delivery is not None:
+                store.deliveries_by_id.pop(delivery.delivery_id, None)
+
+    conflict = dict(
+        comparison_id=comp_id,
+        arm_id="arm_01",
+        assignment_method="Non-randomized assignment was used.",
+        changed_element="The headline changed from A to B.",
+        held_fixed="Nothing alike per the notes.",
+    )
+    # 1) post-as_of row with conflicting assignment/creative metadata
+    future_row = ABTestRow(delivery_id="delivery_01", reported_on="2099-01-01", **conflict)
+    assert _inject_and_plan(future_row) == clean_rows
+
+    # 2) row whose referenced delivery does not exist
+    ghost_row = ABTestRow(delivery_id="delivery_ghost", reported_on=req.as_of, **conflict)
+    assert _inject_and_plan(ghost_row) == clean_rows
+
+    # 3) row whose referenced delivery is dated after as_of
+    future_delivery = DeliveryRecord(
+        delivery_id="delivery_future_x", scope_id="scope_110",
+        delivery_date="2099-01-01", impressions=1, clicks=0,
+        spend_usd=1.0, ad_id="ad_13",
+    )
+    late_row = ABTestRow(delivery_id="delivery_future_x", reported_on=req.as_of, **conflict)
+    assert _inject_and_plan(late_row, future_delivery) == clean_rows
+
+
+# ---------------------------------------------------------------------------
+# 8. Regression: inconsistent held-fixed suppresses isolation/causal claims
+# ---------------------------------------------------------------------------
+
+
+def test_inconsistent_held_fixed_suppresses_isolation_claim():
+    # Randomized assignment consistently recorded; same changed element across
+    # deliveries; DIFFERENT held_fixed wording across deliveries.
+    rows = [
+        _row("arm_1", "d1", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+        _row("arm_1", "d2", method="assigned at random",
+             changed="The copy changed.", held="Nothing alike per the notes."),
+        _row("arm_2", "d3", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+    ]
+    arms = [
+        _arm("arm_1", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+        _arm("arm_2", method="assigned at random",
+             changed="The copy changed.", held="Both arms shared the budget."),
+    ]
+    record = _analyzed_comparison_record(
+        ABTestComparison(comparison_id="ab-test_t", reported_on="2026-06-03", arms=arms),
+        _request(),
+        raw_rows=rows,
+    )
+    finding = record["finding"]
+    assert "inconsistent across deliveries (arm_1 held_fixed)" in finding
+    assert "no consistency is claimed" in finding
+    assert "no single-element attribution is made" in finding
+    assert "isolates one change" not in finding
+    assert "under random assignment" not in finding

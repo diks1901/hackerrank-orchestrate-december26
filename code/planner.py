@@ -456,7 +456,10 @@ def _analyzed_comparison_record(
     action_phrases = [p for p in varied if _ACTION_PHRASE_RE.search(p)]
     multi_variable = len(action_phrases) > 1 or (not action_phrases and len(varied) > 1)
     single_change: tuple[str, str] | None = None
-    if not changed_inconsistent:
+    # Causal-attribution guard: ANY inconsistent multi-delivery metadata
+    # (assignment_method, changed_element, or held_fixed) suppresses every
+    # single-element isolation/causal claim.
+    if not inconsistent:
         if len(action_phrases) == 1:
             single_change = ("change", action_phrases[0])
         elif len(varied) == 1:
@@ -513,6 +516,26 @@ def _analyzed_comparison_record(
         "held_fixed": held,
         "finding": " ".join(parts),
     }
+
+
+def _admissible_ab_rows(store: DatasetStore, request: MarketingRequest, comparison_id: str) -> list:
+    """Raw A/B rows admissible for reporting metadata.
+
+    Mirrors the evidence builder's temporal filters (_build_ab_tests_for_case)
+    exactly: a row is admissible only when reported_on <= request.as_of AND
+    its referenced delivery exists with delivery_date <= request.as_of.
+    Future or invalid rows must never affect changed-element, held-fixed,
+    assignment-method, or consistency claims.
+    """
+    rows: list = []
+    for row in store.ab_tests_by_comparison.get(comparison_id, []):
+        if row.reported_on > request.as_of:
+            continue
+        delivery = store.deliveries_by_id.get(row.delivery_id)
+        if delivery is None or delivery.delivery_date > request.as_of:
+            continue
+        rows.append(row)
+    return rows
 
 
 def _comparisons(
@@ -597,7 +620,7 @@ def plan_case(
         decision_metrics=_decision_metrics(ev, request, interpretation),
         creative_recommendations=_creative_recommendations(ev),
         comparisons=_comparisons(ev, request, {
-            t.comparison_id: store.ab_tests_by_comparison.get(t.comparison_id, [])
+            t.comparison_id: _admissible_ab_rows(store, request, t.comparison_id)
             for t in ev.ab_tests
         }),
         evidence_refs=_evidence_refs(ev, res),
