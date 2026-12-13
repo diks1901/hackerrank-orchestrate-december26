@@ -109,10 +109,11 @@ without a key and never alters numbers. See `evaluation/usage_report.md`.
 python -m pytest tests/ -q
 ```
 
-59 tests cover the evidence engine, the economics engines (NV-1/2/3, MC-1/2/3),
+69 tests cover the evidence engine, the economics engines (NV-1/2/3, MC-1/2/3),
 the allocator (37-sample exact parity, NV-2/MC-2/MC-3 mode behavior, budget
-conservation, directive handling) and enforce that production modules contain
-no case-id rules.
+conservation, directive handling), the reporting layer (video-retention
+creative recommendations and evidence-based A/B comparison records) and
+enforce that production modules contain no case-id rules.
 
 ## Archive contents (code.zip)
 
